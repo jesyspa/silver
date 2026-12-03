@@ -84,10 +84,7 @@ class SilverCfg(val blocks: Seq[SilverBlock], val edges: Seq[SilverEdge], val en
     SilverCfg(blocks, edges, entry, exit)
 
 
-  /**
-    * The loop heads among `loopHeads` at which a traversal starting from `start`, which never enters any of `loopHeads`,
-    * is cut off. A traversal depends on `loopHeads` only through this set.
-    */
+  // Only loop heads that the search can reach and stop at affect the cache key.
   private def cutLoopHeads(start: Iterable[SilverBlock],
                            loopHeads: collection.Set[SilverBlock],
                            getNext: SilverBlock => Iterable[SilverBlock])
@@ -111,8 +108,6 @@ class SilverCfg(val blocks: Seq[SilverBlock], val edges: Seq[SilverEdge], val en
     * @param visitedInit   Used to initialize list of visited nodes.
     * @param loopHeadsSeen All the loop heads that were visited so far.
     * @param getNext       function which returns the successor nodes.
-    * @param memo          results of the searches started so far from a branch point, by that branch point and the
-    *                      loop heads at which the search is cut off.
     * @return (jp, m) where jp is the next join point,
     *         and m maps all branch points which have been already found
     *         to their join points.
