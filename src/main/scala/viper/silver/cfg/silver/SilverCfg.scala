@@ -85,12 +85,34 @@ class SilverCfg(val blocks: Seq[SilverBlock], val edges: Seq[SilverEdge], val en
 
 
   /**
+    * The loop heads among `loopHeads` at which a traversal starting from `start`, which never enters any of `loopHeads`,
+    * is cut off. A traversal depends on `loopHeads` only through this set.
+    */
+  private def cutLoopHeads(start: Iterable[SilverBlock],
+                           loopHeads: collection.Set[SilverBlock],
+                           getNext: SilverBlock => Iterable[SilverBlock])
+  : Set[SilverBlock] = {
+    if (loopHeads.isEmpty) return Set.empty
+    val cut = Set.newBuilder[SilverBlock]
+    val seen = mutable.Set[SilverBlock]()
+    val stack = mutable.Stack.from(start)
+    while (stack.nonEmpty) {
+      val curr = stack.pop()
+      if (loopHeads.contains(curr)) cut += curr
+      else if (seen.add(curr)) stack.pushAll(getNext(curr))
+    }
+    cut.result()
+  }
+
+  /**
     * Recursively finds the next join point to a branch point.
     *
     * @param queueInit     Used to initialize the BFS queue with blocks that are yet to be visited.
     * @param visitedInit   Used to initialize list of visited nodes.
     * @param loopHeadsSeen All the loop heads that were visited so far.
     * @param getNext       function which returns the successor nodes.
+    * @param memo          results of the searches started so far from a branch point, by that branch point and the
+    *                      loop heads at which the search is cut off.
     * @return (jp, m) where jp is the next join point,
     *         and m maps all branch points which have been already found
     *         to their join points.
@@ -100,7 +122,8 @@ class SilverCfg(val blocks: Seq[SilverBlock], val edges: Seq[SilverEdge], val en
                             // We never enqueue loopHeads which we already have seen.
                             // This would lead to non-termination.
                             loopHeadsSeen: Iterable[SilverBlock],
-                            getNext: SilverBlock => Iterable[SilverBlock])
+                            getNext: SilverBlock => Iterable[SilverBlock],
+                            memo: mutable.Map[(SilverBlock, Set[SilverBlock]), (Option[SilverBlock], mutable.Map[SilverBlock, SilverBlock])])
   : (Option[SilverBlock], mutable.Map[SilverBlock, SilverBlock]) = {
 
     var queue = mutable.Queue.from(queueInit)
@@ -125,7 +148,8 @@ class SilverCfg(val blocks: Seq[SilverBlock], val edges: Seq[SilverEdge], val en
               // New branch point found, start findJoinPoint procedure
               // recursively to find the corresponding join point.
               val (joinPoint, innerMap) =
-                findJoinPoint(out.filter(!loopHeads.contains(_)), Seq(curr), loopHeads, getNext)
+                memo.getOrElseUpdate((curr, cutLoopHeads(out, loopHeads, getNext)),
+                  findJoinPoint(out.filter(!loopHeads.contains(_)), Seq(curr), loopHeads, getNext, memo))
               // Add the join points found to the map of all join points.
               map ++= innerMap
               joinPoint foreach {
@@ -152,7 +176,7 @@ class SilverCfg(val blocks: Seq[SilverBlock], val edges: Seq[SilverEdge], val en
     * @return Mapping from all branch points to join points.
     */
   lazy val joinPoints: collection.Map[SilverBlock, SilverBlock] = {
-    val (jp, map) = findJoinPoint(Seq(entry), Seq.empty, Seq.empty, successors)
+    val (jp, map) = findJoinPoint(Seq(entry), Seq.empty, Seq.empty, successors, mutable.Map.empty)
     assert(jp.isEmpty)
     map
   }
