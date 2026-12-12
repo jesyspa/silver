@@ -511,6 +511,8 @@ case class TypeChecker(names: NameAnalyser) {
   }
 
   def ground(exp: PExp, pts: PTypeSubstitution): PTypeSubstitution = {
+    if (pts.hasValidatedPrimitiveBindings) return pts
+
     pts.m.flatMap(kv => kv._2.freeTypeVariables &~ pts.m.keySet).foldLeft(pts)((ts, fv) => {
       var chosenType: PType = PTypeSubstitution.defaultType
       curMember.getAncestor[PDomain] match {

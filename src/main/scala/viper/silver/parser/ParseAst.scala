@@ -630,11 +630,15 @@ trait PExp extends PNode with PDefineBody {
     // `typeSubstitutions` may be a mutable buffer.
     if (substitutions.sizeIs <= 1) substitutions.toList
     else {
+      if (substitutions.head.hasValidatedPrimitiveBindings && substitutions.sizeIs == 2) {
+        val first = substitutions.head
+        val second = substitutions(1)
+        val reduced = PTypeSubstitution.distinctPrimitivePair(first, second)
+        if (reduced.isDefined) return reduced.get
+      }
       val all = substitutions.distinct.zipWithIndex
       all.filter { case (sub, i) => all.forall {
-        case (sup, j) => i == j || !sub.m.forall {
-          case (name, t) => sup.m.contains(name) && isSubtype(sup.m(name), t)
-        }
+        case (sup, j) => i == j || !PTypeSubstitution.subsumes(sup.m, sub.m)
       }} map (_._1)
     }
   }
@@ -679,6 +683,9 @@ case class PTypeSubstitutionInternal(m: PTypeSubstitution, added: PTypeSubstitut
     // Composing with an empty substitution changes nothing
     if (other.m.isEmpty) return Right(this)
 
+    val primitive = PTypeSubstitution.mergePrimitive(m, other)
+    if (primitive.isDefined) return Right(PTypeSubstitutionInternal(primitive.get, added))
+
     val sharedKeys = this.m.keySet.intersect(other.keySet)
     if (sharedKeys.exists(p => this.m.get(p).get != other.get(p).get)) {
       /* no composed substitution if input substitutions do not match */
@@ -722,7 +729,23 @@ case class PTypeSubstitutionInternal(m: PTypeSubstitution, added: PTypeSubstitut
  */
 case class PTypeSubstitution(m: Map[String, PType], canGeneralise: Boolean = false) extends PSubstitutionMap[PTypeSubstitution]
 {
-  require(m.values.forall(_.isValidOrUndeclared), s"Invalid type substitution: $m (${m.map(kv => kv._1 -> kv._2.isValidOrUndeclared)})")
+  if (!hasValidatedPrimitiveBindings)
+    require(m.values.forall(_.isValidOrUndeclared), s"Invalid type substitution: $m (${m.map(kv => kv._1 -> kv._2.isValidOrUndeclared)})")
+
+  private[parser] final def hasValidatedPrimitiveBindings: Boolean =
+    isInstanceOf[PTypeSubstitution.PrimitiveBindings]
+
+  private lazy val primitiveKeyHashes: Option[scala.collection.immutable.HashSet[Int]] = {
+    import scala.collection.immutable.HashSet
+    this match {
+      case p: PTypeSubstitution.PrimitiveBindings => Some(p.keyHashes)
+      case _ if getClass == classOf[PTypeSubstitution] && PTypeSubstitution.isStandardMap(m) &&
+        m.valuesIterator.forall(PTypeSubstitution.isPrimitiveBinding) =>
+        val hashes = HashSet.from(m.keysIterator.map(_.##))
+        Option.when(hashes.size == m.size)(hashes)
+      case _ => None
+    }
+  }
 
   override def insert(name: String, t: PType): Either[(PType, PType), PTypeSubstitution] = {
     require(!m.contains(name))
@@ -831,13 +854,74 @@ case class PTypeSubstitution(m: Map[String, PType], canGeneralise: Boolean = fal
   def this(s: Seq[(String, PType)]) = this(s.toMap)
 
   def isFullyReduced =
-    m.values.forall(pt => !pt.existsFreeTypeVariable(m.contains))
+    hasValidatedPrimitiveBindings || m.values.forall(pt => !pt.existsFreeTypeVariable(m.contains))
 
   assert(isFullyReduced)
   //  assert(keySet.forall(PTypeVar.isFreePTVName))
 }
 
 object PTypeSubstitution {
+  import scala.collection.immutable.{HashMap, HashSet}
+
+  private final class PrimitiveBindings(bindings: HashMap[String, PType], val keyHashes: HashSet[Int],
+                                        val prefix: PTypeSubstitution, val suffix: Map[String, PType])
+    extends PTypeSubstitution(bindings)
+
+  private[parser] def subsumes(sup: Map[String, PType], sub: Map[String, PType]): Boolean =
+    sub.forall { case (name, t) => sup.contains(name) && isSubtype(sup(name), t) }
+
+  private[parser] def distinctPrimitivePair(first: PTypeSubstitution,
+                                           second: PTypeSubstitution): Option[List[PTypeSubstitution]] = {
+    // A certified suffix is disjoint from its prefix. When the suffix is shared,
+    // only the prefixes can affect equality or the existing subtype comparison.
+    @scala.annotation.tailrec
+    def compare(a: PTypeSubstitution, b: PTypeSubstitution, stripped: Boolean): Option[List[PTypeSubstitution]] =
+      (a, b) match {
+        case (x: PrimitiveBindings, y: PrimitiveBindings) if x.suffix eq y.suffix =>
+          compare(x.prefix, y.prefix, true)
+        case _ if stripped =>
+          if (a.m == b.m) Some(List(first))
+          else Some(List(
+            Option.unless(subsumes(b.m, a.m))(first),
+            Option.unless(subsumes(a.m, b.m))(second)
+          ).flatten)
+        case _ => None
+      }
+    compare(first, second, false)
+  }
+
+  private def isStandardMap(m: Map[String, PType]): Boolean = {
+    val cls = m.getClass
+    (m eq Map.empty) || cls == classOf[Map.Map1[_, _]] || cls == classOf[Map.Map2[_, _]] ||
+      cls == classOf[Map.Map3[_, _]] || cls == classOf[Map.Map4[_, _]] || cls == classOf[HashMap[_, _]]
+  }
+
+  private def isPrimitiveBinding(t: PType): Boolean = {
+    val cls = t.getClass
+    cls == classOf[PPrimitiv[_]] || cls == classOf[PBoolImpureType] ||
+      cls == classOf[PBoolWandType] || cls == classOf[PBoolPredicateType]
+  }
+
+  private[parser] def mergePrimitive(left: PTypeSubstitution, right: PTypeSubstitution): Option[PTypeSubstitution] = {
+    val leftSize = left.m.size
+    val rightSize = right.m.size
+    // Rebuild small maps. Do not scan large uncertified histories to start sharing them.
+    if ((leftSize < 24 && rightSize < 24) ||
+      (leftSize > 64 && !left.hasValidatedPrimitiveBindings) ||
+      (rightSize > 64 && !right.hasValidatedPrimitiveBindings)) return None
+
+    val leftIsLarger = leftSize >= rightSize
+    val larger = if (leftIsLarger) left else right
+    val smaller = if (leftIsLarger) right else left
+    for {
+      big <- larger.primitiveKeyHashes
+      small <- smaller.primitiveKeyHashes
+      all = big.concat(small)
+      // A collision bucket's iteration order can depend on insertion order.
+      if all.size == leftSize + rightSize
+    } yield new PrimitiveBindings(HashMap.from(left.m).concat(HashMap.from(right.m)), all, left, right.m)
+  }
+
   val id = new PTypeSubstitution(Seq())
 
   implicit def apply(m: Map[String, PType]): PTypeSubstitution = new PTypeSubstitution(m)
