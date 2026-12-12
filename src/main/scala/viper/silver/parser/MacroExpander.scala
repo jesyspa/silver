@@ -58,16 +58,33 @@ object MacroExpander {
       }
     }
 
-    // Check if macros are defined in the right place
+    // Check if macros are defined in the right place and collect candidate names for the index.
+    val macroNames = mutable.HashSet.empty[String]
     case class InsideMagicWandContext(inside: Boolean = false)
     StrategyBuilder.ContextVisitor[PNode, InsideMagicWandContext](
       {
         case (_: PPackageWand, c) => c.updateContext(c.c.copy(true))
-        case (d: PDefine, c) if c.c.inside =>
-          reports += ParseError("macros cannot be defined inside magic wands proof scripts", d.errorPosition)
+        case (d: PDefine, c) =>
+          macroNames += d.idndef.name
+          if (c.c.inside)
+            reports += ParseError("macros cannot be defined inside magic wands proof scripts", d.errorPosition)
           c
         case (_, c) => c
       }, InsideMagicWandContext()).execute(p)
+
+    val candidateNames = macroNames.toSet
+    lazy val callScopes = try indexCallScopes(p, candidateNames) catch {
+      // Recursive structural hashing can exhaust the stack before the original traversal does.
+      case _: StackOverflowError => None
+    }
+    def namesAtCall(call: PNode): CallNames = {
+      val names = try {
+        callScopes.filter(_ => couldBeMacroCall(call, candidateNames)).map(_.namesAt(call))
+      } catch {
+        case _: StackOverflowError => None
+      }
+      names.getOrElse(legacyCallNames(p, call))
+    }
 
     // Check if all macro parameters are used in the body
     def allParametersUsedInBody(define: PDefine): Option[ParseWarning] = {
@@ -131,9 +148,9 @@ object MacroExpander {
 
       val newMembers = try {
         program.members.map {
-          case n: PDomain => doExpandDefines(globalMacros, n, p)
-          case n: PFunction => doExpandDefines(globalMacros, n, p)
-          case n: PPredicate => doExpandDefines(globalMacros, n, p)
+          case n: PDomain => expandIn(globalMacros, n, namesAtCall)
+          case n: PFunction => expandIn(globalMacros, n, namesAtCall)
+          case n: PPredicate => expandIn(globalMacros, n, namesAtCall)
           case n: PMethod => {
             // Collect local macro definitions
             val localMacros = n.deepCollect { case n: PDefine => n }
@@ -145,7 +162,7 @@ object MacroExpander {
               if (localMacros.isEmpty) n
               else StrategyBuilder.Slim[PNode]({ case mac: PDefine => PSkip()(mac.pos) }).execute(n)
 
-            val expanded = doExpandDefines(localMacros ++ globalMacros, methodWithoutMacros, p)
+            val expanded = expandIn(localMacros ++ globalMacros, methodWithoutMacros, namesAtCall)
             // linearizeMethod only flattens blocks that macro expansion introduces
             if (expanded eq methodWithoutMacros) expanded else linearizeMethod(expanded)
           }
@@ -182,21 +199,32 @@ object MacroExpander {
     * @tparam T       Type parameter of 'subtree' and return type, which is a subtype of PNode
     * @return         The same subtree with all macro calls expanded
     */
-  def doExpandDefines[T <: PNode] (macros: Seq[PDefine], subtree: T, program: PProgram): T = {
+  def doExpandDefines[T <: PNode](macros: Seq[PDefine], subtree: T, program: PProgram): T =
+    expandIn(macros, subtree, call => legacyCallNames(program, call))
 
+  private def expandIn[T <: PNode](macros: Seq[PDefine], subtree: T, namesAtCall: PNode => CallNames): T = {
     // Store the replacements from normal variable to freshly generated variable
     val renamesMap = mutable.Map.empty[String, String]
-    var scopeAtMacroCall = Set.empty[String]
+    var callNames = CallNames(Set.empty, Set.empty, indexed = false)
+    var argumentNames = Set.empty[String]
+    var memberNames = Set.empty[String]
     val scopeOfExpandedMacros = new util.IdentityHashMap[PScope, mutable.Set[String]]()
     var currentMacroScope: PScope = null
 
-    def scope: Set[String] = {
-      if (scopeOfExpandedMacros.containsKey(currentMacroScope)) {
-        scopeAtMacroCall ++ scopeOfExpandedMacros.get(currentMacroScope)
-      } else {
-        scopeAtMacroCall
-      }
+    def collectMemberNames(): Set[String] = {
+      val names = Set.newBuilder[String]
+      StrategyBuilder.SlimVisitor[PNode] {
+        case id: PIdnDef => names += id.name
+        case _ =>
+      }.execute(subtree)
+      names.result()
     }
+    lazy val cachedMemberNames = collectMemberNames()
+
+    def inScope(name: String): Boolean =
+      callNames.local.contains(name) || callNames.global.contains(name) ||
+        argumentNames.contains(name) || memberNames.contains(name) ||
+        scopeOfExpandedMacros.get(currentMacroScope).contains(name)
 
     // If several macros have the same name, the first one in `macros` is used
     val macrosByName: Map[String, PDefine] = macros.distinctBy(_.idndef.name).map(m => m.idndef.name -> m).toMap
@@ -228,7 +256,7 @@ object MacroExpander {
 
         val freshVarName = (name: String, number: Int) => s"$name$$$number"
 
-        while (scope.contains(freshVarName(name, number)))
+        while (inScope(freshVarName(name, number)))
           number += 1
 
         namesToNumbers += name -> number
@@ -300,7 +328,7 @@ object MacroExpander {
       case varDecl: PIdnDef =>
 
         // If variable name is already used in scope
-        if (scope.contains(varDecl.name)) {
+        if (inScope(varDecl.name)) {
 
           // Rename variable
           val freshVarName = getFreshVarName(varDecl.name)
@@ -406,7 +434,7 @@ object MacroExpander {
           }
 
           val newNode = try {
-            scopeAtMacroCall = NameAnalyser().namesInScope(program, Some(macroCall))
+            callNames = namesAtCall(macroCall)
             ctx.parent match {
               case s: PScope => currentMacroScope = s
               case n => currentMacroScope = customGetEnclosingScope(n).get
@@ -450,16 +478,14 @@ object MacroExpander {
             // and we have to add them to scopeOfExpandedMacros for the current scope.
             allExpandedNamesOfAllSuperScopes(currentMacroScope)
 
+            argumentNames = Set.empty
             arguments.foreach(_.foreach(
               StrategyBuilder.SlimVisitor[PNode] {
-                case id: PIdnDef => scopeAtMacroCall += id.name
+                case id: PIdnDef => argumentNames += id.name
                 case _ =>
               }.execute[PNode](_)
             ))
-            StrategyBuilder.SlimVisitor[PNode]({
-              case id: PIdnDef => scopeAtMacroCall += id.name
-              case _ =>
-            }).execute(subtree)
+            memberNames = if (callNames.indexed) cachedMemberNames else collectMemberNames()
             renamesMap.clear()
             replacerOnBody(body, mapParamsToArgs(parameters, arguments), call.pos)
           } catch {
@@ -515,7 +541,112 @@ object MacroExpander {
     }
   }
 
-  /** Whether `expander` in [[doExpandDefines]] reports an error for `n` even if `n` uses no macro.
+  private case class CallNames(local: Set[String], global: Set[String], indexed: Boolean)
+
+  private def legacyCallNames(program: PProgram, call: PNode): CallNames =
+    CallNames(NameAnalyser().namesInScope(program, Some(call)), Set.empty, indexed = false)
+
+  // A superset of matchOnMacroCall for the macro names in the original program.
+  private def couldBeMacroCall(node: PNode, names: Set[String]): Boolean = node match {
+    case PAssign(_, None, rhs) => couldBeMacroCall(rhs, names)
+    case PDomainType(id, None) => names.contains(id.name)
+    case _: PMacroType => true
+    case id: PIdnUse => names.contains(id.name)
+    case id: PIdnUseExp => names.contains(id.name)
+    case call: PCall => call.typeAnnotated.isEmpty && names.contains(call.idnref.name)
+    case _ => false
+  }
+
+  private class CallScopeIndex(snapshots: mutable.HashMap[PNode, Set[String]], globals: Set[String]) {
+    // A rewritten call can still equal an original occurrence. If none matches,
+    // the name analyser would only return the final global names.
+    def namesAt(call: PNode): CallNames = CallNames(snapshots.getOrElse(call, Set.empty), globals, indexed = true)
+  }
+
+  private def indexCallScopes(program: PProgram, macroNames: Set[String]): Option[CallScopeIndex] = {
+    // Project the target-query traversal in NameAnalyser.check onto declaration names.
+    // There are no reference bindings in this mode, and its uniqueness messages are unused.
+    class ScopeNames {
+      var all = Set.empty[String]
+      var outward = Set.empty[String]
+      var member = Set.empty[String]
+    }
+    val globals = new ScopeNames
+    var current = globals
+    val scopes = mutable.Stack.empty[ScopeNames]
+    val snapshots = mutable.HashMap.empty[PNode, Set[String]]
+    var opaque = 0
+
+    // Extensions can define their own equality or declaration semantics. Keep the
+    // original query for those trees and for declarations that can replace earlier ones.
+    val core = classOf[PNode].getProtectionDomain
+    val corePackage = classOf[PNode].getPackageName
+    val coreClasses = mutable.HashSet.empty[Class[_]]
+    def isCore(value: AnyRef): Boolean = {
+      val cls = value.getClass
+      if (coreClasses.contains(cls)) true
+      else if ((cls.getProtectionDomain eq core) && cls.getPackageName == corePackage &&
+        !value.isInstanceOf[PExtender] && !value.isInstanceOf[POverridesDeclaration]) {
+        coreClasses += cls
+        true
+      } else false
+    }
+    var supported = true
+    program.visitOpt({ n =>
+      supported = supported && isCore(n) && (n match {
+        case token: PReserved[_] => isCore(token.rs)
+        case _ => true
+      })
+      if (supported) {
+        // Take the snapshot before adding this declaration or entering this scope.
+        // Equality (not identity) matters, including occurrences in opaque bodies.
+        if (current.all.nonEmpty && couldBeMacroCall(n, macroNames))
+          snapshots.updateWith(n)(previous => Some(previous.fold(current.all)(_ ++ current.all)))
+
+        n match {
+          case _: PNameAnalyserOpaque => opaque += 1
+          case _ if opaque > 0 =>
+          case d: PDeclaration =>
+            val id = d.idndef
+            // Duplicate-identifier reporting in the original query expects source positions.
+            if (!id.pos._1.isInstanceOf[FilePosition]) supported = false
+            else {
+              current.all += id.name
+              d match {
+                case _: PLocalDeclaration =>
+                case _: PMemberDeclaration => current.member += id.name
+                case _ => current.outward += id.name
+              }
+            }
+          case _ =>
+        }
+        n match {
+          case _: PScope if supported && opaque == 0 =>
+            scopes.push(current)
+            current = new ScopeNames
+          case _ =>
+        }
+      }
+      supported
+    }, { n =>
+      if (supported) n match {
+        case _: PNameAnalyserOpaque => opaque -= 1
+        case s: PScope if opaque == 0 =>
+          val nested = current
+          current = scopes.pop()
+          current.all ++= nested.outward
+          current.outward ++= nested.outward
+          if (!s.isInstanceOf[PMember]) {
+            current.all ++= nested.member
+            current.member ++= nested.member
+          }
+        case _ =>
+      }
+    })
+    Option.when(supported)(new CallScopeIndex(snapshots, globals.all))
+  }
+
+  /** Whether `expander` in [[expandIn]] reports an error for `n` even if `n` uses no macro.
     * Keep this in sync with `expander`. */
   private def expanderHandlesWithoutMacro(n: PNode): Boolean = n match {
     case _: PMacroType => true
