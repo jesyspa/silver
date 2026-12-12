@@ -8,13 +8,14 @@ package viper.silver.ast.utility
 
 import viper.silver.ast._
 import org.jgrapht.alg.cycle.CycleDetector
-import org.jgrapht.alg.connectivity.GabowStrongConnectivityInspector
+import org.jgrapht.alg.connectivity.{GabowStrongConnectivityInspector, KosarajuStrongConnectivityInspector}
 import org.jgrapht.graph.{DefaultDirectedGraph, DefaultEdge}
 import org.jgrapht.traverse.TopologicalOrderIterator
 
 import scala.collection.immutable.ListMap
-import scala.collection.mutable.{ListBuffer, Set => MSet}
+import scala.collection.mutable.{HashMap, HashSet, ListBuffer, Set => MSet}
 import scala.jdk.CollectionConverters._
+import scala.util.{Success, Try}
 
 /**
  * Utility methods for functions.
@@ -188,7 +189,48 @@ object Functions {
     *         formed cycles involves the set of functions `fs`.
     */
   def findFunctionCyclesViaPreconditions(program: Program): Map[FuncName, Set[FuncName]] = {
-    findFunctionCyclesVia(program, func => func.pres, allSubexpressions)
+    val via: Function => Seq[Exp] = _.pres
+    val functions = program.functions
+    def legacy = findFunctionCyclesVia(program, via)
+
+    // With one entry the legacy graph never inspects its body or postconditions.
+    // Duplicate names and custom Function equality can also change which edges it keeps.
+    val names = HashSet.empty[FuncName]
+    if (functions.sizeCompare(1) <= 0 ||
+        functions.exists(f => f == null || f.getClass != classOf[Function] || !names.add(f.name)))
+      return legacy
+
+    val graph = Try(getFunctionCallgraph(program)) match {
+      case Success(g) => g
+      // For malformed ASTs, let the legacy traversal determine which error occurs first.
+      case _ => return legacy
+    }
+    if (graph.edgeSet().isEmpty) return ListMap.empty
+
+    // Kosaraju's traversal is iterative, including on deep call chains.
+    val cyclicComponents = HashMap.empty[FuncName, java.util.Set[FuncName]]
+    for (component <- new KosarajuStrongConnectivityInspector(graph).stronglyConnectedSets().asScala) {
+      if (component.size() > 1 || {
+        val f = component.iterator().next()
+        graph.containsEdge(f, f)
+      }) {
+        component.asScala.foreach(f => cyclicComponents(f) = component)
+      }
+    }
+    if (cyclicComponents.isEmpty) return ListMap.empty
+
+    // Removing the entry's non-precondition edges cannot create a cycle. Keep the
+    // original detector and DFS order for entries with a precondition edge that can return.
+    val candidates = functions.iterator.filter { f =>
+      cyclicComponents.get(f.name).exists { component =>
+        f.pres.exists { pre =>
+          var internalCall = false
+          pre.visit { case FuncApp(target, _) => internalCall ||= component.contains(target) }
+          internalCall
+        }
+      }
+    }
+    ListMap.from(candidates.flatMap(findCycleVia(program, _, via, allSubexpressions)))
   }
 
   /** Returns all cycles formed by functions that (transitively through certain subexpressions)
@@ -203,17 +245,13 @@ object Functions {
     */
   def findFunctionCyclesVia(program: Program, via: Function => Seq[Exp], subs: Function => Seq[Exp] = allSubexpressions)
       :Map[FuncName, Set[FuncName]] = {
-    def viaSubs(entryFunc: Function)(otherFunc: Function): Seq[Exp] =
-      if (otherFunc == entryFunc)
-        via(otherFunc)
-      else
-        subs(otherFunc)
+    ListMap.from(program.functions.flatMap(findCycleVia(program, _, via, subs)))
+  }
 
-    val res = program.functions.flatMap(func => {
-      val graph = getFunctionCallgraph(program, viaSubs(func))
-      findCycles(graph, func)
-    })
-    ListMap.from(res)
+  private def findCycleVia(program: Program, entry: Function, via: Function => Seq[Exp],
+                           subs: Function => Seq[Exp]): Option[(FuncName, Set[FuncName])] = {
+    val graph = getFunctionCallgraph(program, f => if (f == entry) via(f) else subs(f))
+    findCycles(graph, entry)
   }
 
   /** Returns all cycles formed by functions that (transitively through certain subexpressions)
