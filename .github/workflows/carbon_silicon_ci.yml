@@ -20,6 +20,7 @@ env:
 
 jobs:
   run_ci:
+    if: ${{ github.repository == 'viperproject/silver' }}
     strategy:
       fail-fast: false
       matrix:
