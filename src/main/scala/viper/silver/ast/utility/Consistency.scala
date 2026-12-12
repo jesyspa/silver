@@ -235,28 +235,27 @@ object Consistency {
     }.flatten.toSeq
   }
 
-  /** checks that all quantified variables appear in all triggers */
+  /** Checks binder coverage per trigger group and quantified occurrences per term. */
   def checkAllVarsMentionedInTriggers(variables: Seq[LocalVarDecl], triggers: Seq[Trigger]) : Seq[ConsistencyError] = {
-    var s = Seq.empty[ConsistencyError]
-    val varsInTriggers : Seq[Set[LocalVar]] = triggers map(t=>{
-      Expressions.getContainedVariablesExcludingLet(t)
-    })
-    variables.foreach(v=>{
-      varsInTriggers.foreach(varList=>{
-        varList.find(_.name == v.name) match {
-          case Some(_) =>
-          case None => s :+= ConsistencyError(s"Variable ${v.name} is not mentioned in one or more triggers.", v.pos)
-        }
-      })
-    })
-    for (t <- triggers) {
-      for (e <- t.exps) {
-        if (!variables.exists(v => e.contains(v.localVar))) {
-          s :+= ConsistencyError(s"Trigger expression $e does not contain any quantified variable.", e.pos)
-        }
+    if (triggers.isEmpty) return Seq.empty
+
+    val errors = List.newBuilder[ConsistencyError]
+    // Group coverage is by name, after accounting for let bindings.
+    val namesInTriggers = triggers.map { t =>
+      Expressions.getContainedVariablesExcludingLet(t).iterator.map(_.name).toSet
+    }
+    for (v <- variables; names <- namesInTriggers if !names.contains(v.name)) {
+      errors += ConsistencyError(s"Variable ${v.name} is not mentioned in one or more triggers.", v.pos)
+    }
+
+    // Term coverage instead requires a typed syntactic occurrence, including inside lets.
+    lazy val quantified = variables.iterator.map(_.localVar).toSet
+    for (t <- triggers; e <- t.exps) {
+      if (quantified.isEmpty || !e.existsDefined { case v: LocalVar if quantified.contains(v) => () }) {
+        errors += ConsistencyError(s"Trigger expression $e does not contain any quantified variable.", e.pos)
       }
     }
-    s
+    errors.result()
   }
 
   def noGhostOperations(n: Node) = !n.existsDefined {
